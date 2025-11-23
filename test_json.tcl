@@ -9,7 +9,7 @@ puts "Test 1: Simple values"
 set encoded [cbor::encode 42]
 puts "  Integer: [cbor::toJSON $encoded]"
 
-set encoded [cbor::encode "Hello, World!"]
+set encoded [cbor::encode "Hello, World!" -type text]
 puts "  String: [cbor::toJSON $encoded]"
 
 set encoded [cbor::encode true]

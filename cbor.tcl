@@ -5,7 +5,7 @@
 # Version: 1.1.1
 # Extended features: Tags, canonical encoding, diagnostic notation, JSON conversion
 
-package provide cbor 1.1
+package provide cbor 1.1.1
 
 namespace eval ::cbor {
     namespace export encode decode encodeArray encodeMap encodeBytes encodeText \
