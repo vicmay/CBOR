@@ -6,8 +6,11 @@ A pure TCL implementation of CBOR (Concise Binary Object Representation) as defi
 
 - **Pure TCL** - No compilation required, works on any TCL installation
 - **Complete Implementation** - Supports all major CBOR data types
-- **Simple API** - Just two commands: `cbor::encode` and `cbor::decode`
+- **Simple API** - Intuitive encoding and decoding commands
 - **RFC 8949 Compliant** - Follows the official CBOR specification
+- **Extended Features** - Tag support, canonical encoding, diagnostic notation
+- **Type Control** - Force specific encoding types with hints
+- **Streaming Support** - Indefinite-length encoding for large data
 
 ## Supported Data Types
 
@@ -159,37 +162,136 @@ set decoded [cbor::decode $encoded]
 puts "Decoded: $decoded"
 ```
 
+## Quick Start
+
+```tcl
+package require cbor
+
+# Basic encoding/decoding
+set encoded [cbor::encode "Hello, CBOR!"]
+set decoded [cbor::decode $encoded]
+
+# With tags
+set tagged [cbor::encode $timestamp -tag 1]
+
+# Type hints
+set text [cbor::encode "123" -type text]
+
+# Canonical encoding
+set canonical [cbor::encode $dict -canonical 1]
+
+# Diagnostic notation
+puts [cbor::toDiagnostic $encoded]
+```
+
+## Extended Features
+
+### Tag Support
+
+```tcl
+# Encode with semantic tags
+set datetime [cbor::encodeDateTime "2024-11-22T17:43:00Z"]
+set epoch [cbor::encodeEpoch [clock seconds]]
+set uri [cbor::encodeURI "https://example.com"]
+
+# Preserve tags when decoding
+set decoded [cbor::decode $data -preservetags 1]
+puts "Tag: [dict get $decoded __tag__]"
+```
+
+### Type Hints
+
+```tcl
+# Force specific encoding types
+cbor::encode "123" -type text      ;# Text string, not integer
+cbor::encode 1.0 -type float       ;# Float, not integer
+cbor::encode $data -binary 1       ;# Byte string
+```
+
+### Canonical Encoding
+
+```tcl
+# Deterministic encoding for cryptographic applications
+set canonical [cbor::encode $dict -canonical 1]
+```
+
+### Indefinite-Length Encoding
+
+```tcl
+# For streaming applications
+set stream [cbor::encodeArray $bigList -indefinite 1]
+set stream [cbor::encodeMap $bigDict -indefinite 1]
+```
+
+### Diagnostic Notation
+
+```tcl
+# Human-readable CBOR representation
+set encoded [cbor::encode [dict create "a" 1 "b" [list 2 3]]]
+puts [cbor::toDiagnostic $encoded]
+# Output: {"a": 1, "b": [2, 3]}
+```
+
 ## API Reference
 
-### `cbor::encode value`
+### `cbor::encode value ?options?`
 
 Encodes a TCL value into CBOR binary format.
 
 **Parameters:**
 - `value` - The TCL value to encode (integer, string, list, dict, boolean, null, float)
 
+**Options:**
+- `-tag N` - Wrap value with semantic tag N
+- `-type TYPE` - Force specific type (integer, float, text, bytes, array, map, boolean, null)
+- `-binary 1` - Encode as byte string instead of text string
+- `-canonical 1` - Use canonical encoding (sorted map keys)
+
 **Returns:**
 - Binary string containing the CBOR-encoded data
 
-**Example:**
+**Examples:**
 ```tcl
 set encoded [cbor::encode [list 1 2 3]]
+set tagged [cbor::encode $value -tag 1]
+set canonical [cbor::encode $dict -canonical 1]
 ```
 
-### `cbor::decode data`
+### `cbor::decode data ?options?`
 
 Decodes CBOR binary data into a TCL value.
 
 **Parameters:**
 - `data` - Binary string containing CBOR-encoded data
 
+**Options:**
+- `-preservetags 1` - Return tags as `{__tag__ N __value__ V}` dicts
+- `-interprettags 1` - Interpret semantic tags (e.g., datetime)
+
 **Returns:**
 - The decoded TCL value
 
-**Example:**
+**Examples:**
 ```tcl
 set value [cbor::decode $encoded]
+set tagged [cbor::decode $data -preservetags 1]
 ```
+
+### Additional Functions
+
+- `cbor::encodeArray list ?-indefinite 1? ?-canonical 1?` - Encode array
+- `cbor::encodeMap dict ?-indefinite 1? ?-canonical 1?` - Encode map
+- `cbor::encodeBytes data` - Encode byte string
+- `cbor::encodeText text` - Encode text string
+- `cbor::encodeTagged tag value` - Encode tagged value
+- `cbor::encodeDateTime dateString` - Encode RFC 3339 datetime (tag 0)
+- `cbor::encodeEpoch timestamp` - Encode Unix timestamp (tag 1)
+- `cbor::encodeURI uri` - Encode URI (tag 32)
+- `cbor::encodeSelfDescribe value` - Self-describing CBOR (tag 55799)
+- `cbor::toDiagnostic data` - Convert to diagnostic notation
+- `cbor::validate data` - Validate CBOR data
+- `cbor::sizeof data` - Get size in bytes
+- `cbor::isSelfDescribing data` - Check for self-describing tag
 
 ## Type Mapping
 

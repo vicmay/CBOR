@@ -2,12 +2,15 @@
 # Concise Binary Object Representation
 #
 # Package: cbor
-# Version: 1.0
+# Version: 1.1
+# Extended features: Tags, canonical encoding, diagnostic notation
 
-package provide cbor 1.0
+package provide cbor 1.1
 
 namespace eval ::cbor {
-    namespace export encode decode encodeArray encodeMap
+    namespace export encode decode encodeArray encodeMap encodeBytes encodeText \
+        encodeTag encodeTagged encodeDateTime encodeEpoch encodeURI encodeSelfDescribe \
+        toDiagnostic validate sizeof isSelfDescribing
     
     # CBOR Major Types
     variable MAJOR_UINT 0      ;# Unsigned integer
@@ -34,7 +37,7 @@ namespace eval ::cbor {
 }
 
 # Encode a TCL value to CBOR binary format
-proc ::cbor::encode {value} {
+proc ::cbor::encode {value args} {
     variable MAJOR_UINT
     variable MAJOR_NINT
     variable MAJOR_TEXT
@@ -45,46 +48,67 @@ proc ::cbor::encode {value} {
     variable SIMPLE_TRUE
     variable SIMPLE_NULL
     
-    # Detect type and encode accordingly
-    set type [detectType $value]
+    # Parse options
+    array set opts {-tag "" -type "" -binary 0 -canonical 0}
+    array set opts $args
     
-    switch -exact -- $type {
-        "null" {
-            return [encodeSimple $SIMPLE_NULL]
-        }
-        "boolean" {
-            if {$value} {
-                return [encodeSimple $SIMPLE_TRUE]
-            } else {
-                return [encodeSimple $SIMPLE_FALSE]
+    # Encode the value based on options
+    if {$opts(-type) ne ""} {
+        set encoded [encodeWithType $value $opts(-type) $opts(-canonical)]
+    } elseif {$opts(-binary)} {
+        set encoded [encodeBytes $value]
+    } else {
+        # Detect type and encode accordingly
+        set type [detectType $value]
+        
+        switch -exact -- $type {
+            "null" {
+                set encoded [encodeSimple $SIMPLE_NULL]
+            }
+            "boolean" {
+                if {$value} {
+                    set encoded [encodeSimple $SIMPLE_TRUE]
+                } else {
+                    set encoded [encodeSimple $SIMPLE_FALSE]
+                }
+            }
+            "integer" {
+                set encoded [encodeInteger $value]
+            }
+            "float" {
+                set encoded [encodeFloat $value]
+            }
+            "string" {
+                set encoded [encodeText $value]
+            }
+            "list" {
+                set encoded [encodeArray $value -canonical $opts(-canonical)]
+            }
+            "dict" {
+                set encoded [encodeMap $value -canonical $opts(-canonical)]
+            }
+            default {
+                # Default to text string
+                set encoded [encodeText $value]
             }
         }
-        "integer" {
-            return [encodeInteger $value]
-        }
-        "float" {
-            return [encodeFloat $value]
-        }
-        "string" {
-            return [encodeText $value]
-        }
-        "list" {
-            return [encodeArray $value]
-        }
-        "dict" {
-            return [encodeMap $value]
-        }
-        default {
-            # Default to text string
-            return [encodeText $value]
-        }
     }
+    
+    # If tag specified, wrap in tag
+    if {$opts(-tag) ne ""} {
+        return [encodeTag $opts(-tag) $encoded]
+    }
+    
+    return $encoded
 }
 
 # Decode CBOR binary format to TCL value
-proc ::cbor::decode {data} {
+proc ::cbor::decode {data args} {
+    array set opts {-preservetags 0 -interprettags 0}
+    array set opts $args
+    
     set pos 0
-    set result [decodeValue data pos]
+    set result [decodeValue data pos $opts(-preservetags) $opts(-interprettags)]
     return $result
 }
 
@@ -216,32 +240,100 @@ proc ::cbor::encodeBytes {bytes} {
 }
 
 # Encode an array (list)
-proc ::cbor::encodeArray {list} {
+proc ::cbor::encodeArray {list args} {
     variable MAJOR_ARRAY
+    variable AI_INDEFINITE
     
-    set length [llength $list]
-    set result [encodeUnsigned $MAJOR_ARRAY $length]
+    array set opts {-indefinite 0 -canonical 0}
+    array set opts $args
     
-    foreach item $list {
-        append result [encode $item]
+    if {$opts(-indefinite)} {
+        # Indefinite-length array
+        set major [expr {$MAJOR_ARRAY << 5}]
+        set result [binary format c [expr {$major | $AI_INDEFINITE}]]
+        
+        foreach item $list {
+            if {$opts(-canonical)} {
+                append result [encode $item -canonical 1]
+            } else {
+                append result [encode $item]
+            }
+        }
+        
+        # Add break marker (0xff)
+        append result [binary format c 0xff]
+        return $result
+    } else {
+        # Definite-length array
+        set length [llength $list]
+        set result [encodeUnsigned $MAJOR_ARRAY $length]
+        
+        foreach item $list {
+            if {$opts(-canonical)} {
+                append result [encode $item -canonical 1]
+            } else {
+                append result [encode $item]
+            }
+        }
+        
+        return $result
     }
-    
-    return $result
 }
 
 # Encode a map (dict)
-proc ::cbor::encodeMap {dict} {
+proc ::cbor::encodeMap {dict args} {
     variable MAJOR_MAP
+    variable AI_INDEFINITE
     
-    set length [expr {[dict size $dict]}]
-    set result [encodeUnsigned $MAJOR_MAP $length]
+    array set opts {-indefinite 0 -canonical 0}
+    array set opts $args
     
-    dict for {key value} $dict {
-        append result [encode $key]
-        append result [encode $value]
+    if {$opts(-canonical)} {
+        # RFC 8949 §4.2: Sort keys by encoded byte order
+        set encodedPairs [list]
+        dict for {key value} $dict {
+            set encKey [encode $key]
+            set encVal [encode $value -canonical 1]
+            lappend encodedPairs [list $encKey $encVal]
+        }
+        
+        # Sort by encoded key bytes (lexicographic)
+        set sortedPairs [lsort -command ::cbor::compareBytes $encodedPairs]
+        
+        set length [llength $sortedPairs]
+        set result [encodeUnsigned $MAJOR_MAP $length]
+        
+        foreach pair $sortedPairs {
+            lassign $pair encKey encVal
+            append result $encKey $encVal
+        }
+        
+        return $result
+    } elseif {$opts(-indefinite)} {
+        # Indefinite-length map
+        set major [expr {$MAJOR_MAP << 5}]
+        set result [binary format c [expr {$major | $AI_INDEFINITE}]]
+        
+        dict for {key value} $dict {
+            append result [encode $key]
+            append result [encode $value]
+        }
+        
+        # Add break marker (0xff)
+        append result [binary format c 0xff]
+        return $result
+    } else {
+        # Definite-length map
+        set length [expr {[dict size $dict]}]
+        set result [encodeUnsigned $MAJOR_MAP $length]
+        
+        dict for {key value} $dict {
+            append result [encode $key]
+            append result [encode $value]
+        }
+        
+        return $result
     }
-    
-    return $result
 }
 
 # Encode a simple value
@@ -265,7 +357,7 @@ proc ::cbor::encodeFloat {value} {
 }
 
 # Decode a CBOR value from binary data
-proc ::cbor::decodeValue {dataVar posVar} {
+proc ::cbor::decodeValue {dataVar posVar {preserveTags 0} {interpretTags 0}} {
     upvar $dataVar data
     upvar $posVar pos
     
@@ -311,15 +403,25 @@ proc ::cbor::decodeValue {dataVar posVar} {
         }
         4 {
             # Array
-            return [decodeArray data pos $argument]
+            return [decodeArray data pos $argument $preserveTags $interpretTags]
         }
         5 {
             # Map
-            return [decodeMap data pos $argument]
+            return [decodeMap data pos $argument $preserveTags $interpretTags]
         }
         6 {
-            # Tag - skip tag and decode tagged value
-            return [decodeValue data pos]
+            # Tag
+            set tagNum $argument
+            set taggedValue [decodeValue data pos $preserveTags $interpretTags]
+            
+            if {$interpretTags} {
+                return [interpretTag $tagNum $taggedValue]
+            } elseif {$preserveTags} {
+                return [dict create __tag__ $tagNum __value__ $taggedValue]
+            } else {
+                # Default: just return the value (current behavior)
+                return $taggedValue
+            }
         }
         7 {
             # Simple value or float
@@ -391,7 +493,7 @@ proc ::cbor::readBytes {dataVar posVar length} {
 }
 
 # Decode an array
-proc ::cbor::decodeArray {dataVar posVar length} {
+proc ::cbor::decodeArray {dataVar posVar length {preserveTags 0} {interpretTags 0}} {
     upvar $dataVar data
     upvar $posVar pos
     
@@ -405,11 +507,11 @@ proc ::cbor::decodeArray {dataVar posVar length} {
                 incr pos
                 break
             }
-            lappend result [decodeValue data pos]
+            lappend result [decodeValue data pos $preserveTags $interpretTags]
         }
     } else {
         for {set i 0} {$i < $length} {incr i} {
-            lappend result [decodeValue data pos]
+            lappend result [decodeValue data pos $preserveTags $interpretTags]
         }
     }
     
@@ -417,7 +519,7 @@ proc ::cbor::decodeArray {dataVar posVar length} {
 }
 
 # Decode a map
-proc ::cbor::decodeMap {dataVar posVar length} {
+proc ::cbor::decodeMap {dataVar posVar length {preserveTags 0} {interpretTags 0}} {
     upvar $dataVar data
     upvar $posVar pos
     
@@ -431,14 +533,14 @@ proc ::cbor::decodeMap {dataVar posVar length} {
                 incr pos
                 break
             }
-            set key [decodeValue data pos]
-            set value [decodeValue data pos]
+            set key [decodeValue data pos $preserveTags $interpretTags]
+            set value [decodeValue data pos $preserveTags $interpretTags]
             dict set result $key $value
         }
     } else {
         for {set i 0} {$i < $length} {incr i} {
-            set key [decodeValue data pos]
-            set value [decodeValue data pos]
+            set key [decodeValue data pos $preserveTags $interpretTags]
+            set value [decodeValue data pos $preserveTags $interpretTags]
             dict set result $key $value
         }
     }
@@ -523,7 +625,311 @@ proc ::cbor::halfFloatToDouble {bits} {
     return [expr {$sign ? -$value : $value}]
 }
 
+# Encode with explicit type
+proc ::cbor::encodeWithType {value type {canonical 0}} {
+    variable SIMPLE_TRUE
+    variable SIMPLE_FALSE
+    variable SIMPLE_NULL
+    
+    switch -exact -- $type {
+        "integer" { return [encodeInteger $value] }
+        "float"   { return [encodeFloat $value] }
+        "text"    { return [encodeText $value] }
+        "bytes"   { return [encodeBytes $value] }
+        "array"   { return [encodeArray $value -canonical $canonical] }
+        "map"     { return [encodeMap $value -canonical $canonical] }
+        "boolean" { 
+            return [encodeSimple [expr {$value ? $SIMPLE_TRUE : $SIMPLE_FALSE}]]
+        }
+        "null"    { 
+            return [encodeSimple $SIMPLE_NULL]
+        }
+        default {
+            error "Unknown type: $type"
+        }
+    }
+}
+
+# Encode a tag
+proc ::cbor::encodeTag {tag value} {
+    variable MAJOR_TAG
+    set result [encodeUnsigned $MAJOR_TAG $tag]
+    append result $value
+    return $result
+}
+
+# Encode a tagged value (alias for convenience)
+proc ::cbor::encodeTagged {tag value} {
+    set encoded [encode $value]
+    return [encodeTag $tag $encoded]
+}
+
+# Semantic tag encoding helpers
+proc ::cbor::encodeDateTime {dateString} {
+    # Tag 0: RFC 3339 datetime string
+    return [encodeTagged 0 $dateString]
+}
+
+proc ::cbor::encodeEpoch {timestamp} {
+    # Tag 1: Epoch-based datetime
+    return [encodeTagged 1 $timestamp]
+}
+
+proc ::cbor::encodeURI {uri} {
+    # Tag 32: URI
+    return [encodeTagged 32 $uri]
+}
+
+proc ::cbor::encodeSelfDescribe {value} {
+    # Tag 55799: Self-describing CBOR
+    return [encodeTagged 55799 $value]
+}
+
+# Interpret semantic tags
+proc ::cbor::interpretTag {tag value} {
+    switch -exact -- $tag {
+        0 {
+            # RFC 3339 datetime string - try to parse it
+            if {[catch {clock scan $value -format "%Y-%m-%dT%H:%M:%SZ"}]} {
+                # If parsing fails, just return the string
+                return $value
+            } else {
+                return $value
+            }
+        }
+        1 {
+            # Epoch timestamp - already in correct format
+            return $value
+        }
+        2 {
+            # Positive bignum (byte string) - return as-is for now
+            return $value
+        }
+        3 {
+            # Negative bignum - return as-is for now
+            return $value
+        }
+        32 {
+            # URI - just return as string
+            return $value
+        }
+        55799 {
+            # Self-describe CBOR marker
+            return $value
+        }
+        default {
+            # Unknown tag - return with tag info
+            return [dict create __tag__ $tag __value__ $value]
+        }
+    }
+}
+
+# Compare bytes for canonical encoding
+proc ::cbor::compareBytes {a b} {
+    lassign $a aKey aVal
+    lassign $b bKey bVal
+    
+    # First compare by length
+    set aLen [string length $aKey]
+    set bLen [string length $bKey]
+    
+    if {$aLen < $bLen} {
+        return -1
+    } elseif {$aLen > $bLen} {
+        return 1
+    }
+    
+    # Same length - lexicographic byte comparison
+    return [string compare $aKey $bKey]
+}
+
+# Convert CBOR to diagnostic notation
+proc ::cbor::toDiagnostic {data} {
+    set pos 0
+    return [valueToDiagnostic data pos]
+}
+
+proc ::cbor::valueToDiagnostic {dataVar posVar} {
+    upvar $dataVar data
+    upvar $posVar pos
+    
+    variable MAJOR_UINT
+    variable MAJOR_NINT
+    variable MAJOR_BYTES
+    variable MAJOR_TEXT
+    variable MAJOR_ARRAY
+    variable MAJOR_MAP
+    variable MAJOR_TAG
+    variable MAJOR_SIMPLE
+    
+    binary scan [string index $data $pos] cu initialByte
+    incr pos
+    
+    set majorType [expr {($initialByte >> 5) & 0x07}]
+    set additionalInfo [expr {$initialByte & 0x1f}]
+    
+    if {$majorType != 7} {
+        set argument [readArgument data pos $additionalInfo]
+    }
+    
+    switch -exact -- $majorType {
+        0 { 
+            # Unsigned integer
+            return $argument 
+        }
+        1 { 
+            # Negative integer
+            return "-[expr {$argument + 1}]" 
+        }
+        2 { 
+            # Byte string
+            set bytes [readBytes data pos $argument]
+            return "h'[binary encode hex $bytes]'"
+        }
+        3 {
+            # Text string
+            set bytes [readBytes data pos $argument]
+            set text [encoding convertfrom utf-8 $bytes]
+            return "\"[string map {\" \\\"} $text]\""
+        }
+        4 {
+            # Array
+            if {$argument == -1} {
+                # Indefinite length
+                set result "\[_ "
+                set first 1
+                while {1} {
+                    binary scan [string index $data $pos] cu byte
+                    if {$byte == 0xff} {
+                        incr pos
+                        break
+                    }
+                    if {!$first} { append result ", " }
+                    set first 0
+                    append result [valueToDiagnostic data pos]
+                }
+                append result "\]"
+            } else {
+                set result "\["
+                for {set i 0} {$i < $argument} {incr i} {
+                    if {$i > 0} { append result ", " }
+                    append result [valueToDiagnostic data pos]
+                }
+                append result "\]"
+            }
+            return $result
+        }
+        5 {
+            # Map
+            if {$argument == -1} {
+                # Indefinite length
+                set result "{_ "
+                set first 1
+                while {1} {
+                    binary scan [string index $data $pos] cu byte
+                    if {$byte == 0xff} {
+                        incr pos
+                        break
+                    }
+                    if {!$first} { append result ", " }
+                    set first 0
+                    append result [valueToDiagnostic data pos]
+                    append result ": "
+                    append result [valueToDiagnostic data pos]
+                }
+                append result "}"
+            } else {
+                set result "{"
+                set first 1
+                for {set i 0} {$i < $argument} {incr i} {
+                    if {!$first} { append result ", " }
+                    set first 0
+                    append result [valueToDiagnostic data pos]
+                    append result ": "
+                    append result [valueToDiagnostic data pos]
+                }
+                append result "}"
+            }
+            return $result
+        }
+        6 {
+            # Tag
+            set taggedVal [valueToDiagnostic data pos]
+            return "${argument}(${taggedVal})"
+        }
+        7 {
+            # Simple/float
+            switch -exact -- $additionalInfo {
+                20 { return "false" }
+                21 { return "true" }
+                22 { return "null" }
+                23 { return "undefined" }
+                25 {
+                    # Half-precision float
+                    binary scan [string range $data $pos [expr {$pos + 1}]] Su bits
+                    incr pos 2
+                    set floatVal [halfFloatToDouble $bits]
+                    return $floatVal
+                }
+                26 {
+                    # Single-precision float
+                    binary scan [string range $data $pos [expr {$pos + 3}]] R floatValue
+                    incr pos 4
+                    return $floatValue
+                }
+                27 {
+                    # Double-precision float
+                    binary scan [string range $data $pos [expr {$pos + 7}]] Q floatValue
+                    incr pos 8
+                    return $floatValue
+                }
+                31 {
+                    return "break"
+                }
+                default {
+                    return "simple($additionalInfo)"
+                }
+            }
+        }
+    }
+}
+
+# Validate CBOR data
+proc ::cbor::validate {data} {
+    if {[string length $data] == 0} {
+        return 0
+    }
+    if {[catch {
+        set pos 0
+        decodeValue data pos
+        # Check if we consumed all the data
+        if {$pos != [string length $data]} {
+            return 0
+        }
+    } err]} {
+        return 0
+    }
+    return 1
+}
+
+# Get size of CBOR data
+proc ::cbor::sizeof {data} {
+    return [string length $data]
+}
+
+# Check if data is self-describing CBOR
+proc ::cbor::isSelfDescribing {data} {
+    # Check for tag 55799 (0xd9d9f7)
+    if {[string length $data] < 3} {
+        return 0
+    }
+    binary scan [string range $data 0 2] H6 prefix
+    return [expr {$prefix eq "d9d9f7"}]
+}
+
 # Public API
 namespace eval ::cbor {
-    namespace export encode decode encodeArray encodeMap
+    namespace export encode decode encodeArray encodeMap encodeBytes encodeText \
+        encodeTag encodeTagged encodeDateTime encodeEpoch encodeURI encodeSelfDescribe \
+        toDiagnostic validate sizeof isSelfDescribing
 }
