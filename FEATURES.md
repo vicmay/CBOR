@@ -151,6 +151,52 @@ puts [cbor::toDiagnostic $encoded]
 h'0102030405'
 ```
 
+## JSON Conversion
+
+### Convert CBOR to JSON
+
+```tcl
+# Basic conversion
+set encoded [cbor::encodeMap [dict create "name" "Alice" "age" 30]]
+puts [cbor::toJSON $encoded]
+# Output: {"name":"Alice","age":30}
+
+# Pretty-printed
+puts [cbor::toJSON $encoded -pretty 1]
+# Output:
+# {
+#   "name": "Alice",
+#   "age": 30
+# }
+
+# Custom indentation
+puts [cbor::toJSON $encoded -pretty 1 -indent 4]
+```
+
+### Type Conversions
+
+| CBOR Type | JSON Output | Notes |
+|-----------|-------------|-------|
+| Integer | Number | Direct conversion |
+| Float | Number | NaN/Infinity → `null` |
+| Text string | String | Properly escaped |
+| Byte string | String | Base64 encoded |
+| Array | Array | `[...]` |
+| Map | Object | `{...}` |
+| Boolean | `true`/`false` | Direct conversion |
+| Null | `null` | Direct conversion |
+| Undefined | `null` | No undefined in JSON |
+| Tags | Stripped | Only value converted |
+
+### Features
+
+- **Compact or pretty-printed output**
+- **Proper JSON escaping** - Handles `\n`, `\t`, `\"`, control characters
+- **Base64 encoding for binary data**
+- **Special float handling** - NaN and Infinity become `null`
+- **Tag stripping** - Tags are removed, only values converted
+- **Configurable indentation** - Default 2 spaces, customizable
+
 ## Utility Functions
 
 ### Validation

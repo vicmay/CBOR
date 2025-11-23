@@ -232,6 +232,26 @@ puts [cbor::toDiagnostic $encoded]
 # Output: {"a": 1, "b": [2, 3]}
 ```
 
+### JSON Conversion
+
+```tcl
+# Convert CBOR to JSON
+set encoded [cbor::encodeMap [dict create "name" "Alice" "age" 30]]
+puts [cbor::toJSON $encoded]
+# Output: {"name":"Alice","age":30}
+
+# Pretty-printed JSON
+puts [cbor::toJSON $encoded -pretty 1]
+# Output:
+# {
+#   "name": "Alice",
+#   "age": 30
+# }
+
+# Custom indentation
+puts [cbor::toJSON $encoded -pretty 1 -indent 4]
+```
+
 ## API Reference
 
 ### `cbor::encode value ?options?`
@@ -289,6 +309,7 @@ set tagged [cbor::decode $data -preservetags 1]
 - `cbor::encodeURI uri` - Encode URI (tag 32)
 - `cbor::encodeSelfDescribe value` - Self-describing CBOR (tag 55799)
 - `cbor::toDiagnostic data` - Convert to diagnostic notation
+- `cbor::toJSON data ?-pretty 1? ?-indent N?` - Convert to JSON
 - `cbor::validate data` - Validate CBOR data
 - `cbor::sizeof data` - Get size in bytes
 - `cbor::isSelfDescribing data` - Check for self-describing tag

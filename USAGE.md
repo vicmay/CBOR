@@ -164,11 +164,82 @@ Encodes a value with self-describing CBOR tag 55799.
 #### `cbor::toDiagnostic data`
 Converts CBOR binary data to human-readable diagnostic notation.
 
+**Syntax:**
+```tcl
+cbor::toDiagnostic data
+```
+
+**Parameters:**
+- `data` - CBOR binary data
+
+**Returns:**
+- String in diagnostic notation format
+
 **Example:**
 ```tcl
-set encoded [cbor::encode [list 1 2 3]]
+set encoded [cbor::encode [dict create "a" 1 "b" [list 2 3]]]
 puts [cbor::toDiagnostic $encoded]
-# Output: [1, 2, 3]
+# Output: {"a": 1, "b": [2, 3]}
+```
+
+#### `cbor::toJSON data ?-pretty 0|1? ?-indent N?`
+Convert CBOR binary data to JSON format.
+
+**Syntax:**
+```tcl
+cbor::toJSON data ?-pretty 0|1? ?-indent N?
+```
+
+**Parameters:**
+- `data` - CBOR binary data
+
+**Options:**
+- `-pretty 0|1` - Enable pretty-printing (default: 0)
+- `-indent N` - Number of spaces for indentation (default: 2)
+
+**Returns:**
+- String in JSON format
+
+**Type Conversions:**
+- Integers → JSON numbers
+- Floats → JSON numbers (NaN/Infinity → `null`)
+- Text strings → JSON strings (properly escaped)
+- Byte strings → Base64-encoded JSON strings
+- Arrays → JSON arrays
+- Maps → JSON objects
+- Booleans → JSON `true`/`false`
+- Null → JSON `null`
+- Undefined → JSON `null`
+- Tags → Stripped (only value converted)
+
+**Examples:**
+```tcl
+# Compact JSON
+set encoded [cbor::encodeMap [dict create "name" "Alice" "age" 30]]
+puts [cbor::toJSON $encoded]
+# Output: {"name":"Alice","age":30}
+
+# Pretty-printed JSON
+puts [cbor::toJSON $encoded -pretty 1]
+# Output:
+# {
+#   "name": "Alice",
+#   "age": 30
+# }
+
+# Custom indentation
+puts [cbor::toJSON $encoded -pretty 1 -indent 4]
+
+# Binary data (base64 encoded)
+set binary [binary format H* "deadbeef"]
+set encoded [cbor::encodeBytes $binary]
+puts [cbor::toJSON $encoded]
+# Output: "3q2+7w=="
+
+# Tagged values (tags stripped)
+set datetime [cbor::encodeDateTime "2024-11-22T22:00:00Z"]
+puts [cbor::toJSON $datetime]
+# Output: "2024-11-22T22:00:00Z"
 ```
 
 #### `cbor::validate data`

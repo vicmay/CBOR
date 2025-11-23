@@ -2,8 +2,8 @@
 # Concise Binary Object Representation
 #
 # Package: cbor
-# Version: 1.1
-# Extended features: Tags, canonical encoding, diagnostic notation
+# Version: 1.1.1
+# Extended features: Tags, canonical encoding, diagnostic notation, JSON conversion
 
 package provide cbor 1.1
 
@@ -927,9 +927,224 @@ proc ::cbor::isSelfDescribing {data} {
     return [expr {$prefix eq "d9d9f7"}]
 }
 
+# Convert CBOR to JSON
+proc ::cbor::toJSON {data args} {
+    array set opts {-pretty 0 -indent 2}
+    array set opts $args
+    
+    set pos 0
+    return [valueToJSON data pos $opts(-pretty) 0 $opts(-indent)]
+}
+
+proc ::cbor::valueToJSON {dataVar posVar pretty depth indentSize} {
+    upvar $dataVar data
+    upvar $posVar pos
+    
+    variable MAJOR_UINT
+    variable MAJOR_NINT
+    variable MAJOR_BYTES
+    variable MAJOR_TEXT
+    variable MAJOR_ARRAY
+    variable MAJOR_MAP
+    variable MAJOR_TAG
+    variable MAJOR_SIMPLE
+    
+    binary scan [string index $data $pos] cu initialByte
+    incr pos
+    
+    set majorType [expr {($initialByte >> 5) & 0x07}]
+    set additionalInfo [expr {$initialByte & 0x1f}]
+    
+    if {$majorType != 7} {
+        set argument [readArgument data pos $additionalInfo]
+    }
+    
+    switch -exact -- $majorType {
+        0 { 
+            # Unsigned integer
+            return $argument 
+        }
+        1 { 
+            # Negative integer
+            return [expr {-1 - $argument}]
+        }
+        2 { 
+            # Byte string - encode as base64 string
+            set bytes [readBytes data pos $argument]
+            return "\"[binary encode base64 -maxlen 0 $bytes]\""
+        }
+        3 {
+            # Text string - escape for JSON
+            set bytes [readBytes data pos $argument]
+            set text [encoding convertfrom utf-8 $bytes]
+            return [jsonEscapeString $text]
+        }
+        4 {
+            # Array
+            if {$pretty} {
+                set indent [string repeat " " [expr {$depth * $indentSize}]]
+                set innerIndent [string repeat " " [expr {($depth + 1) * $indentSize}]]
+            }
+            
+            if {$argument == -1} {
+                # Indefinite length
+                set items [list]
+                while {1} {
+                    binary scan [string index $data $pos] cu byte
+                    if {$byte == 0xff} {
+                        incr pos
+                        break
+                    }
+                    lappend items [valueToJSON data pos $pretty [expr {$depth + 1}] $indentSize]
+                }
+                if {$pretty && [llength $items] > 0} {
+                    return "\[\n${innerIndent}[join $items ",\n${innerIndent}"]\n${indent}\]"
+                } else {
+                    return "\[[join $items ","]\]"
+                }
+            } else {
+                set items [list]
+                for {set i 0} {$i < $argument} {incr i} {
+                    lappend items [valueToJSON data pos $pretty [expr {$depth + 1}] $indentSize]
+                }
+                if {$pretty && [llength $items] > 0} {
+                    return "\[\n${innerIndent}[join $items ",\n${innerIndent}"]\n${indent}\]"
+                } else {
+                    return "\[[join $items ","]\]"
+                }
+            }
+        }
+        5 {
+            # Map
+            if {$pretty} {
+                set indent [string repeat " " [expr {$depth * $indentSize}]]
+                set innerIndent [string repeat " " [expr {($depth + 1) * $indentSize}]]
+            }
+            
+            if {$argument == -1} {
+                # Indefinite length
+                set pairs [list]
+                while {1} {
+                    binary scan [string index $data $pos] cu byte
+                    if {$byte == 0xff} {
+                        incr pos
+                        break
+                    }
+                    set key [valueToJSON data pos $pretty [expr {$depth + 1}] $indentSize]
+                    set value [valueToJSON data pos $pretty [expr {$depth + 1}] $indentSize]
+                    if {$pretty} {
+                        lappend pairs "${key}: ${value}"
+                    } else {
+                        lappend pairs "${key}:${value}"
+                    }
+                }
+                if {$pretty && [llength $pairs] > 0} {
+                    return "{\n${innerIndent}[join $pairs ",\n${innerIndent}"]\n${indent}}"
+                } else {
+                    return "{[join $pairs ","]}"
+                }
+            } else {
+                set pairs [list]
+                for {set i 0} {$i < $argument} {incr i} {
+                    set key [valueToJSON data pos $pretty [expr {$depth + 1}] $indentSize]
+                    set value [valueToJSON data pos $pretty [expr {$depth + 1}] $indentSize]
+                    if {$pretty} {
+                        lappend pairs "${key}: ${value}"
+                    } else {
+                        lappend pairs "${key}:${value}"
+                    }
+                }
+                if {$pretty && [llength $pairs] > 0} {
+                    return "{\n${innerIndent}[join $pairs ",\n${innerIndent}"]\n${indent}}"
+                } else {
+                    return "{[join $pairs ","]}"
+                }
+            }
+        }
+        6 {
+            # Tag - skip tag and convert the value
+            return [valueToJSON data pos $pretty $depth $indentSize]
+        }
+        7 {
+            # Simple/float
+            switch -exact -- $additionalInfo {
+                20 { return "false" }
+                21 { return "true" }
+                22 { return "null" }
+                23 { return "null" } ;# undefined -> null in JSON
+                25 {
+                    # Half-precision float
+                    binary scan [string range $data $pos [expr {$pos + 1}]] Su bits
+                    incr pos 2
+                    set floatVal [halfFloatToDouble $bits]
+                    return [formatJSONNumber $floatVal]
+                }
+                26 {
+                    # Single-precision float
+                    binary scan [string range $data $pos [expr {$pos + 3}]] R floatValue
+                    incr pos 4
+                    return [formatJSONNumber $floatValue]
+                }
+                27 {
+                    # Double-precision float
+                    binary scan [string range $data $pos [expr {$pos + 7}]] Q floatValue
+                    incr pos 8
+                    return [formatJSONNumber $floatValue]
+                }
+                default {
+                    # Unknown simple value -> null
+                    return "null"
+                }
+            }
+        }
+    }
+}
+
+# Helper to escape strings for JSON
+proc ::cbor::jsonEscapeString {str} {
+    set escaped [string map {
+        \" \\\"
+        \\ \\\\
+        \b \\b
+        \f \\f
+        \n \\n
+        \r \\r
+        \t \\t
+    } $str]
+    
+    # Escape control characters
+    set result ""
+    foreach char [split $escaped ""] {
+        scan $char %c code
+        if {$code < 32} {
+            append result [format "\\u%04x" $code]
+        } else {
+            append result $char
+        }
+    }
+    
+    return "\"${result}\""
+}
+
+# Helper to format numbers for JSON (handle special float values)
+proc ::cbor::formatJSONNumber {num} {
+    if {[string is double -strict $num]} {
+        if {$num eq "Inf" || $num eq "-Inf"} {
+            return "null"  ;# JSON doesn't support infinity
+        } elseif {$num eq "NaN"} {
+            return "null"  ;# JSON doesn't support NaN
+        } else {
+            # Format number, removing unnecessary trailing zeros
+            set formatted [format "%.15g" $num]
+            return $formatted
+        }
+    }
+    return $num
+}
+
 # Public API
 namespace eval ::cbor {
     namespace export encode decode encodeArray encodeMap encodeBytes encodeText \
         encodeTag encodeTagged encodeDateTime encodeEpoch encodeURI encodeSelfDescribe \
-        toDiagnostic validate sizeof isSelfDescribing
+        toDiagnostic toJSON validate sizeof isSelfDescribing
 }

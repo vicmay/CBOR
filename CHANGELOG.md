@@ -1,5 +1,29 @@
 # Changelog
 
+## Version 1.1.1 - JSON Conversion (2024-11-22)
+
+### New Features
+
+#### JSON Conversion
+- **`cbor::toJSON`** - Convert CBOR to JSON format
+  - Compact mode (default)
+  - Pretty-print mode with configurable indentation
+  - Proper JSON string escaping
+  - Base64 encoding for byte strings
+  - Special float handling (NaN/Infinity → `null`)
+  - Tag stripping (only values converted)
+  - Full support for all CBOR types
+
+### Documentation
+- Updated `README.md` with JSON conversion examples
+- Updated `FEATURES.md` with JSON conversion section
+- Updated `USAGE.md` with complete `toJSON` API reference
+- Added `example_json.tcl` with practical examples
+
+### Files Added
+- `test_json.tcl` - JSON conversion test suite
+- `example_json.tcl` - JSON conversion examples
+
 ## Version 1.1 - Extended Features (2024-11-22)
 
 ### New Features
