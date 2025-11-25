@@ -2,10 +2,10 @@
 # Concise Binary Object Representation
 #
 # Package: cbor
-# Version: 1.1.1
-# Extended features: Tags, canonical encoding, diagnostic notation, JSON conversion
+# Version: 1.2.0
+# Extended features: Tags, canonical encoding, diagnostic notation, JSON conversion, streaming I/O
 
-package provide cbor 1.1.1
+package provide cbor 1.2.0
 
 namespace eval ::cbor {
     namespace export encode decode encodeArray encodeMap encodeBytes encodeText \
@@ -371,6 +371,7 @@ proc ::cbor::decodeValue {dataVar posVar {preserveTags 0} {interpretTags 0}} {
     variable MAJOR_SIMPLE
     
     # Read initial byte
+    requireBytes data pos 1
     binary scan [string index $data $pos] cu initialByte
     incr pos
     
@@ -433,6 +434,17 @@ proc ::cbor::decodeValue {dataVar posVar {preserveTags 0} {interpretTags 0}} {
     }
 }
 
+# Ensure a minimum number of bytes are available for decoding
+proc ::cbor::requireBytes {dataVar posVar needed} {
+    upvar $dataVar data
+    upvar $posVar pos
+
+    set remaining [expr {[string length $data] - $pos}]
+    if {$remaining < $needed} {
+        error "CBOR_NEED_MORE_DATA $needed $remaining"
+    }
+}
+
 # Read argument value based on additional info
 proc ::cbor::readArgument {dataVar posVar additionalInfo} {
     upvar $dataVar data
@@ -450,24 +462,28 @@ proc ::cbor::readArgument {dataVar posVar additionalInfo} {
     switch -exact -- $additionalInfo {
         24 {
             # 1-byte uint8
+            requireBytes data pos 1
             binary scan [string index $data $pos] cu value
             incr pos
             return $value
         }
         25 {
             # 2-byte uint16
+            requireBytes data pos 2
             binary scan [string range $data $pos [expr {$pos + 1}]] Su value
             incr pos 2
             return $value
         }
         26 {
             # 4-byte uint32
+            requireBytes data pos 4
             binary scan [string range $data $pos [expr {$pos + 3}]] Iu value
             incr pos 4
             return $value
         }
         27 {
             # 8-byte uint64
+            requireBytes data pos 8
             binary scan [string range $data $pos [expr {$pos + 7}]] Wu value
             incr pos 8
             return $value
@@ -487,6 +503,7 @@ proc ::cbor::readBytes {dataVar posVar length} {
     upvar $dataVar data
     upvar $posVar pos
     
+    requireBytes data pos $length
     set bytes [string range $data $pos [expr {$pos + $length - 1}]]
     incr pos $length
     return $bytes
@@ -502,6 +519,7 @@ proc ::cbor::decodeArray {dataVar posVar length {preserveTags 0} {interpretTags 
     if {$length == -1} {
         # Indefinite length - read until break
         while {1} {
+            requireBytes data pos 1
             binary scan [string index $data $pos] cu byte
             if {$byte == 0xff} {
                 incr pos
@@ -528,6 +546,7 @@ proc ::cbor::decodeMap {dataVar posVar length {preserveTags 0} {interpretTags 0}
     if {$length == -1} {
         # Indefinite length - read until break
         while {1} {
+            requireBytes data pos 1
             binary scan [string index $data $pos] cu byte
             if {$byte == 0xff} {
                 incr pos
@@ -910,6 +929,267 @@ proc ::cbor::validate {data} {
         return 0
     }
     return 1
+}
+
+# Streaming decode API
+
+proc ::cbor::streamDecoderCreate {channel args} {
+    array set opts {-preservetags 0 -interprettags 0 -buffersize 4096}
+    array set opts $args
+
+    set decoder [dict create \
+        channel $channel \
+        buffer "" \
+        pos 0 \
+        eof 0 \
+        preservetags $opts(-preservetags) \
+        interprettags $opts(-interprettags) \
+        buffersize $opts(-buffersize)]
+
+    return $decoder
+}
+
+proc ::cbor::streamDecoderClose {decoderVar} {
+    upvar $decoderVar decoder
+    # Clear state (channel is managed by caller)
+    set decoder [dict create]
+}
+
+proc ::cbor::streamHasMore {decoderVar} {
+    upvar $decoderVar decoder
+
+    set buffer    [dict get $decoder buffer]
+    set pos       [dict get $decoder pos]
+    set eof       [dict get $decoder eof]
+    set channel   [dict get $decoder channel]
+    set buffersize [dict get $decoder buffersize]
+
+    # If there is unread data in the buffer, we definitely have more
+    if {$pos < [string length $buffer]} {
+        return 1
+    }
+
+    # If we've already seen EOF and no buffered data, there is nothing more
+    if {$eof} {
+        return 0
+    }
+
+    # Buffer is exhausted but EOF not known: try to read more
+    set chunk [read $channel $buffersize]
+    if {[string length $chunk] == 0} {
+        set eof 1
+        dict set decoder eof $eof
+        return 0
+    }
+
+    append buffer $chunk
+    dict set decoder buffer $buffer
+    dict set decoder pos $pos
+
+    return 1
+}
+
+proc ::cbor::streamDecodeNext {decoderVar} {
+    upvar $decoderVar decoder
+
+    set channel      [dict get $decoder channel]
+    set buffersize   [dict get $decoder buffersize]
+    set preservetags [dict get $decoder preservetags]
+    set interprettags [dict get $decoder interprettags]
+
+    # Local copies for mutation
+    set buffer [dict get $decoder buffer]
+    set pos    [dict get $decoder pos]
+    set eof    [dict get $decoder eof]
+
+    while {1} {
+        if {$pos >= [string length $buffer]} {
+            if {$eof} {
+                error "No more CBOR data in stream"
+            }
+
+            # Read more data from channel
+            set chunk [read $channel $buffersize]
+            if {[string length $chunk] == 0} {
+                set eof 1
+                # No more data available; fail as incomplete
+                error "Incomplete CBOR data at end of stream"
+            }
+            append buffer $chunk
+        }
+
+        # Attempt to decode from current buffer
+        set localPos $pos
+        if {[catch {
+            set value [decodeValue buffer localPos $preservetags $interprettags]
+        } err]} {
+            if {[string match "CBOR_NEED_MORE_DATA*" $err]} {
+                # Need more bytes: read and retry
+                if {$eof} {
+                    error "Incomplete CBOR data at end of stream"
+                }
+                set chunk [read $channel $buffersize]
+                if {[string length $chunk] == 0} {
+                    set eof 1
+                    error "Incomplete CBOR data at end of stream"
+                }
+                append buffer $chunk
+                continue
+            }
+            # Propagate real errors
+            error $err
+        }
+
+        # Successful decode: update decoder state
+        set pos $localPos
+
+        # Optionally trim consumed data to keep buffer small
+        if {$pos > 1024} {
+            set buffer [string range $buffer $pos end]
+            set pos 0
+        }
+
+        dict set decoder buffer $buffer
+        dict set decoder pos $pos
+        dict set decoder eof $eof
+
+        return $value
+    }
+}
+
+# Streaming encode API
+
+proc ::cbor::streamEncoderCreate {channel} {
+    set encoder [dict create \
+        channel $channel \
+        stack [list]]
+    return $encoder
+}
+
+proc ::cbor::streamEncoderClose {encoderVar} {
+    upvar $encoderVar encoder
+    # Verify all containers are closed
+    set stack [dict get $encoder stack]
+    if {[llength $stack] > 0} {
+        error "Unclosed containers in stream encoder"
+    }
+    set encoder [dict create]
+}
+
+proc ::cbor::streamWrite {encoderVar data} {
+    upvar $encoderVar encoder
+    set channel [dict get $encoder channel]
+    puts -nonewline $channel $data
+}
+
+proc ::cbor::streamEncodeValue {encoderVar value args} {
+    upvar $encoderVar encoder
+    set encoded [encode $value {*}$args]
+    streamWrite encoder $encoded
+}
+
+proc ::cbor::streamEncodeArrayStart {encoderVar args} {
+    upvar $encoderVar encoder
+    variable MAJOR_ARRAY
+    variable AI_INDEFINITE
+    
+    array set opts {-indefinite 0}
+    array set opts $args
+    
+    if {$opts(-indefinite)} {
+        # Indefinite-length array
+        set major [expr {$MAJOR_ARRAY << 5}]
+        set header [binary format c [expr {$major | $AI_INDEFINITE}]]
+        streamWrite encoder $header
+        
+        # Push to stack
+        set stack [dict get $encoder stack]
+        lappend stack [dict create type array indefinite 1]
+        dict set encoder stack $stack
+    } else {
+        error "streamEncodeArrayStart requires -indefinite 1 (use streamEncodeValue for definite arrays)"
+    }
+}
+
+proc ::cbor::streamEncodeMapStart {encoderVar args} {
+    upvar $encoderVar encoder
+    variable MAJOR_MAP
+    variable AI_INDEFINITE
+    
+    array set opts {-indefinite 0}
+    array set opts $args
+    
+    if {$opts(-indefinite)} {
+        # Indefinite-length map
+        set major [expr {$MAJOR_MAP << 5}]
+        set header [binary format c [expr {$major | $AI_INDEFINITE}]]
+        streamWrite encoder $header
+        
+        # Push to stack
+        set stack [dict get $encoder stack]
+        lappend stack [dict create type map indefinite 1]
+        dict set encoder stack $stack
+    } else {
+        error "streamEncodeMapStart requires -indefinite 1 (use streamEncodeValue for definite maps)"
+    }
+}
+
+proc ::cbor::streamEncodeBreak {encoderVar} {
+    upvar $encoderVar encoder
+    
+    # Verify we're in an indefinite container
+    set stack [dict get $encoder stack]
+    if {[llength $stack] == 0} {
+        error "streamEncodeBreak called outside of indefinite container"
+    }
+    
+    set top [lindex $stack end]
+    if {![dict get $top indefinite]} {
+        error "streamEncodeBreak called in definite-length container"
+    }
+    
+    # Write break marker
+    streamWrite encoder [binary format c 0xff]
+    
+    # Pop from stack
+    set stack [lrange $stack 0 end-1]
+    dict set encoder stack $stack
+}
+
+proc ::cbor::streamEncodeArrayItem {encoderVar value args} {
+    upvar $encoderVar encoder
+    
+    # Verify we're in an array
+    set stack [dict get $encoder stack]
+    if {[llength $stack] == 0} {
+        error "streamEncodeArrayItem called outside of array"
+    }
+    
+    set top [lindex $stack end]
+    if {[dict get $top type] ne "array"} {
+        error "streamEncodeArrayItem called outside of array"
+    }
+    
+    streamEncodeValue encoder $value {*}$args
+}
+
+proc ::cbor::streamEncodeMapPair {encoderVar key value args} {
+    upvar $encoderVar encoder
+    
+    # Verify we're in a map
+    set stack [dict get $encoder stack]
+    if {[llength $stack] == 0} {
+        error "streamEncodeMapPair called outside of map"
+    }
+    
+    set top [lindex $stack end]
+    if {[dict get $top type] ne "map"} {
+        error "streamEncodeMapPair called outside of map"
+    }
+    
+    # Encode key and value
+    streamEncodeValue encoder $key -type text
+    streamEncodeValue encoder $value {*}$args
 }
 
 # Get size of CBOR data
